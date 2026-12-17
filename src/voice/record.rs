@@ -131,15 +131,186 @@ fn rms_amplitude(samples: &[i16]) -> u32 {
     ((sum / samples.len() as u64) as f64).sqrt() as u32
 }
 
-pub(super) fn record_default_microphone(recording: &AtomicBool) -> Result<(Vec<u8>, u32), String> {
-    let device = cpal::default_host()
+enum CaptureAttempt {
+    Recorded {
+        bytes: Vec<u8>,
+        sample_rate: u32,
+        peak_rms: u32,
+    },
+    Silent,
+}
+
+fn normalized_device_name(name: &str) -> String {
+    name.trim().to_owned()
+}
+
+/// Lists available input devices for the microphone picker.
+pub fn input_microphone_names() -> Vec<String> {
+    let host = cpal::default_host();
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for device in devices {
+            let name = normalized_device_name(&device.name().unwrap_or_default());
+            if !name.is_empty() && !names.iter().any(|known| known == &name) {
+                names.push(name);
+            }
+        }
+    }
+    if let Some(device) = host.default_input_device() {
+        let name = normalized_device_name(&device.name().unwrap_or_default());
+        if !name.is_empty() && !names.iter().any(|known| known == &name) {
+            names.insert(0, name);
+        }
+    }
+    names
+}
+
+fn find_input_device_by_name(preferred: &str) -> Option<(String, cpal::Device)> {
+    let wanted = normalized_device_name(preferred);
+    if wanted.is_empty() {
+        return None;
+    }
+    let host = cpal::default_host();
+    let devices = host.input_devices().ok()?;
+    for device in devices {
+        let name = normalized_device_name(&device.name().unwrap_or_default());
+        if name == wanted {
+            return Some((name, device));
+        }
+    }
+    None
+}
+
+/// Input devices to try, starting with the OS default microphone. A USB
+/// audio interface selected as default (for monitoring) can deliver pure
+/// digital silence, so silent devices are skipped in favour of the next one.
+fn input_device_candidates() -> Vec<(String, cpal::Device)> {
+    let host = cpal::default_host();
+    let mut candidates: Vec<(String, cpal::Device)> = Vec::new();
+    if let Some(device) = host.default_input_device() {
+        let name =
+            normalized_device_name(&device.name().unwrap_or_else(|_| "<unknown>".to_owned()));
+        candidates.push((name, device));
+    }
+    if let Ok(devices) = host.input_devices() {
+        for device in devices {
+            let name = normalized_device_name(&device.name().unwrap_or_default());
+            if name.is_empty() || candidates.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            candidates.push((name, device));
+        }
+    }
+    candidates
+}
+
+fn resolve_input_device(preferred: Option<&str>) -> Result<(String, cpal::Device), String> {
+    if let Some(preferred) = preferred.map(str::trim).filter(|name| !name.is_empty()) {
+        if let Some(device) = find_input_device_by_name(preferred) {
+            return Ok(device);
+        }
+        log::warn!("selected voice microphone not found, using Windows default: {preferred:?}");
+    }
+    let host = cpal::default_host();
+    let device = host
         .default_input_device()
+        .or_else(|| {
+            host.input_devices()
+                .ok()
+                .and_then(|mut devices| devices.next())
+        })
         .ok_or_else(|| "Микрофон Windows не найден".to_owned())?;
+    let name = normalized_device_name(&device.name().unwrap_or_else(|_| "<unknown>".to_owned()));
+    Ok((name, device))
+}
+
+pub(super) fn record_default_microphone(
+    recording: &AtomicBool,
+    preferred: Option<&str>,
+) -> Result<(Vec<u8>, u32), String> {
+    if let Some(preferred) = preferred.map(str::trim).filter(|name| !name.is_empty())
+        && let Some((name, device)) = find_input_device_by_name(preferred)
+    {
+        match record_from_device(device, &name, recording, None)? {
+            CaptureAttempt::Recorded {
+                bytes,
+                sample_rate,
+                peak_rms,
+            } => {
+                if peak_rms == 0 {
+                    if !recording.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("Запись голоса отменена".to_owned());
+                    }
+                    return Err(format!(
+                        "Выбранный микрофон «{name}» даёт тишину. Выберите другой микрофон в меню «Микрофон»."
+                    ));
+                }
+                log::info!("voice capture device selected: device={name:?} peak_rms={peak_rms}");
+                return Ok((bytes, sample_rate));
+            }
+            CaptureAttempt::Silent => {
+                return Err(format!(
+                    "Выбранный микрофон «{name}» даёт тишину. Выберите другой микрофон в меню «Микрофон»."
+                ));
+            }
+        }
+    } else if let Some(preferred) = preferred.map(str::trim).filter(|name| !name.is_empty()) {
+        log::warn!("selected voice microphone not found, falling back to default: {preferred:?}");
+    }
+    let candidates = input_device_candidates();
+    if candidates.is_empty() {
+        return Err("Микрофон Windows не найден".to_owned());
+    }
+    let total = candidates.len();
+    let mut silent_devices: Vec<String> = Vec::new();
+    for (index, (name, device)) in candidates.into_iter().enumerate() {
+        let silent_abort_after = (index + 1 < total).then_some(Duration::from_millis(1200));
+        match record_from_device(device, &name, recording, silent_abort_after)? {
+            CaptureAttempt::Recorded {
+                bytes,
+                sample_rate,
+                peak_rms,
+            } => {
+                if peak_rms == 0 {
+                    silent_devices.push(name);
+                    continue;
+                }
+                log::info!("voice capture device selected: device={name:?} peak_rms={peak_rms}");
+                return Ok((bytes, sample_rate));
+            }
+            CaptureAttempt::Silent => {
+                log::warn!(
+                    "voice input device gives digital silence, trying next: device={name:?}"
+                );
+                silent_devices.push(name);
+                if !recording.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("Запись голоса отменена".to_owned());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Микрофоны дают тишину ({}). Проверьте, что нужный микрофон включён и выбран в настройках звука Windows",
+        silent_devices.join(", ")
+    ))
+}
+
+fn record_from_device(
+    device: cpal::Device,
+    device_name: &str,
+    recording: &AtomicBool,
+    silent_abort_after: Option<Duration>,
+) -> Result<CaptureAttempt, String> {
     let config = device
         .default_input_config()
         .map_err(|_| "Не удалось прочитать настройки микрофона".to_owned())?;
     let sample_rate = validate_sample_rate(config.sample_rate().0)?;
     let channels = usize::from(config.channels());
+    log::info!(
+        "voice input device: name={device_name:?} rate={} channels={channels} format={:?}",
+        config.sample_rate().0,
+        config.sample_format()
+    );
     let samples = Arc::new(Mutex::new(Vec::<i16>::new()));
     let output = Arc::clone(&samples);
     let error = |_| log::warn!("microphone capture error");
@@ -190,6 +361,7 @@ pub(super) fn record_default_microphone(recording: &AtomicBool) -> Result<(Vec<u
         SILENCE_DURATION,
         MAX_SILENCE_BEFORE_SPEECH,
     );
+    let mut peak_rms: u32 = 0;
     while recording.load(std::sync::atomic::Ordering::Acquire) && started.elapsed() < MAX_RECORDING
     {
         std::thread::sleep(Duration::from_millis(20));
@@ -199,6 +371,13 @@ pub(super) fn record_default_microphone(recording: &AtomicBool) -> Result<(Vec<u
             if len >= window_samples {
                 let window = &samples_guard[len - window_samples..];
                 let rms = rms_amplitude(window);
+                peak_rms = peak_rms.max(rms);
+                if let Some(abort_after) = silent_abort_after
+                    && peak_rms == 0
+                    && started.elapsed() >= abort_after
+                {
+                    return Ok(CaptureAttempt::Silent);
+                }
                 let elapsed = started.elapsed();
                 if elapsed < STARTUP_GRACE_DURATION {
                     min_ambient_rms = min_ambient_rms.min(rms);
@@ -231,15 +410,20 @@ pub(super) fn record_default_microphone(recording: &AtomicBool) -> Result<(Vec<u
         .iter()
         .flat_map(|sample| sample.to_le_bytes())
         .collect();
-    Ok((bytes, sample_rate))
+    Ok(CaptureAttempt::Recorded {
+        bytes,
+        sample_rate,
+        peak_rms,
+    })
 }
 
 /// Captures microphone audio and invokes the consumer with short PCM16 mono chunks while recording.
 pub(super) fn stream_default_microphone(
     recording: &AtomicBool,
+    preferred: Option<&str>,
     mut consume: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<u32, String> {
-    record_microphone(recording, move |chunk| {
+    record_microphone(recording, preferred, move |chunk| {
         let bytes = chunk
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
@@ -248,11 +432,9 @@ pub(super) fn stream_default_microphone(
     })
 }
 
-/// Returns the validated sample rate used by the default microphone.
-pub(super) fn default_microphone_sample_rate() -> Result<u32, String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or_else(|| "Микрофон Windows не найден".to_owned())?;
+/// Returns the validated sample rate used by the selected or default microphone.
+pub(super) fn default_microphone_sample_rate(preferred: Option<&str>) -> Result<u32, String> {
+    let (_, device) = resolve_input_device(preferred)?;
     let config = device
         .default_input_config()
         .map_err(|_| "Не удалось прочитать настройки микрофона".to_owned())?;
@@ -261,16 +443,20 @@ pub(super) fn default_microphone_sample_rate() -> Result<u32, String> {
 
 fn record_microphone(
     recording: &AtomicBool,
+    preferred: Option<&str>,
     mut consume: impl FnMut(Vec<i16>) -> Result<(), String>,
 ) -> Result<u32, String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or_else(|| "Микрофон Windows не найден".to_owned())?;
+    let (device_name, device) = resolve_input_device(preferred)?;
     let config = device
         .default_input_config()
         .map_err(|_| "Не удалось прочитать настройки микрофона".to_owned())?;
     let rate = validate_sample_rate(config.sample_rate().0)?;
     let channels = usize::from(config.channels());
+    log::info!(
+        "voice input device (streaming): name={device_name:?} rate={} channels={channels} format={:?}",
+        config.sample_rate().0,
+        config.sample_format()
+    );
     let (chunks_tx, chunks_rx) = mpsc::sync_channel(32);
     let error = |_| log::warn!("microphone capture error");
     let stream = match config.sample_format() {

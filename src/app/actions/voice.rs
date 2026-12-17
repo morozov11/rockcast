@@ -22,14 +22,18 @@ impl RockCastApp {
         self.loading_stations = false;
         self.loading_more_stations = false;
         crate::voice_prompts::play(crate::voice_prompts::Prompt::Beep, self.lang);
-        log::info!("voice button pressed: locale=ru-RU");
+        let locale = self.effective_communication_language();
+        log::info!("voice button pressed: locale={locale}");
         self.status = "Слушаю вас… Назовите группу или станцию".into();
         let recording = Arc::new(AtomicBool::new(true));
         self.voice_recording = Some(Arc::clone(&recording));
         let tx = self.ui_tx.clone();
         let rockserver = self.rockserver.clone();
-        // Voice commands are currently Russian regardless of UI translation.
-        let locale = "ru-RU".to_owned();
+        let microphone = self
+            .settings
+            .voice_microphone
+            .clone()
+            .filter(|name| !name.trim().is_empty());
         if self
             .background
             .spawn(move |_| {
@@ -48,6 +52,7 @@ impl RockCastApp {
                     rockserver.recognizer_mode(),
                     None,
                     recording,
+                    microphone.as_deref(),
                 )));
             })
             .is_err()

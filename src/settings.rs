@@ -40,6 +40,13 @@ pub struct AppSettings {
     pub eq_enabled: bool,
     #[serde(default)]
     pub language: crate::i18n::Lang,
+    /// Preferred communication language code from RockServer `/api/v1/languages`.
+    /// `None` falls back to the UI language until the user selects one.
+    #[serde(default)]
+    pub communication_language: Option<String>,
+    /// Selected voice input device name; `None` uses the Windows default microphone.
+    #[serde(default)]
+    pub voice_microphone: Option<String>,
     #[serde(default)]
     pub station_name_col_w: Option<f32>,
     #[serde(default)]
@@ -131,6 +138,23 @@ fn default_volume() -> u8 {
 }
 
 impl AppSettings {
+    /// Effective communication language code used in search and voice frames.
+    pub fn effective_communication_language(&self, ui_lang: crate::i18n::Lang) -> String {
+        if let Some(code) = self
+            .communication_language
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+        {
+            return code.to_ascii_lowercase();
+        }
+        match ui_lang {
+            crate::i18n::Lang::Ru => "ru",
+            crate::i18n::Lang::En => "en",
+        }
+        .to_owned()
+    }
+
     pub fn load() -> Self {
         let path = settings_path();
         match Self::load_from(&path) {
@@ -265,6 +289,54 @@ mod tests {
         fs::write(&path, b"{").unwrap();
         assert!(AppSettings::load_from(&path).is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn communication_language_round_trips_and_falls_back_to_ui_language() {
+        let dir = std::env::temp_dir().join(format!(
+            "rockcast-communication-language-settings-{}",
+            std::process::id()
+        ));
+        let path = dir.join("settings.json");
+        let expected = AppSettings {
+            communication_language: Some("en".into()),
+            ..Default::default()
+        };
+        expected.save_to(&path).unwrap();
+        let actual = AppSettings::load_from(&path).unwrap();
+        assert_eq!(actual.communication_language.as_deref(), Some("en"));
+        assert_eq!(
+            actual.effective_communication_language(crate::i18n::Lang::Ru),
+            "en"
+        );
+        let default = AppSettings::default();
+        assert_eq!(
+            default.effective_communication_language(crate::i18n::Lang::Ru),
+            "ru"
+        );
+        assert_eq!(
+            default.effective_communication_language(crate::i18n::Lang::En),
+            "en"
+        );
+        let blank = AppSettings {
+            communication_language: Some("  ".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            blank.effective_communication_language(crate::i18n::Lang::En),
+            "en"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn voice_microphone_round_trips_and_defaults_to_none() {
+        assert!(AppSettings::default().voice_microphone.is_none());
+        let parsed: AppSettings = serde_json::from_value(serde_json::json!({
+            "voice_microphone": "USB Microphone"
+        }))
+        .unwrap();
+        assert_eq!(parsed.voice_microphone.as_deref(), Some("USB Microphone"));
     }
 
     #[test]

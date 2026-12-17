@@ -20,6 +20,7 @@ use crate::stations::Station;
 use dto::{NormalizedQueryDto, VoiceAction, VoiceEvent};
 pub use dto::{VoiceCommandStatus, VoiceStreamErrorCode};
 pub use rank::clean_voice_query;
+pub use record::input_microphone_names;
 use rank::rerank_voice_candidates;
 use record::{
     default_microphone_sample_rate, record_default_microphone, stream_default_microphone,
@@ -147,8 +148,12 @@ pub fn capture_and_recognize(
     recognizer_mode: &str,
     surface_id: Option<&str>,
     recording: Arc<std::sync::atomic::AtomicBool>,
+    microphone: Option<&str>,
 ) -> Result<VoiceOutcome, VoiceError> {
-    log::info!("voice capture started: locale={locale}");
+    log::info!(
+        "voice capture started: locale={locale} microphone={:?}",
+        microphone
+    );
     if recognizer_mode == "streaming_v3" {
         return capture_and_recognize_streaming(
             base_url,
@@ -156,9 +161,10 @@ pub fn capture_and_recognize(
             locale,
             surface_id,
             recording,
+            microphone,
         );
     }
-    let (audio, device_rate) = record_default_microphone(&recording)?;
+    let (audio, device_rate) = record_default_microphone(&recording, microphone)?;
     let samples = pcm16_bytes_to_samples(&audio);
     let audio = pcm16_samples_to_bytes(&resample_pcm16_mono(
         &samples,
@@ -198,8 +204,9 @@ fn capture_and_recognize_streaming(
     locale: &str,
     surface_id: Option<&str>,
     recording: Arc<std::sync::atomic::AtomicBool>,
+    microphone: Option<&str>,
 ) -> Result<VoiceOutcome, VoiceError> {
-    let device_rate = default_microphone_sample_rate()?;
+    let device_rate = default_microphone_sample_rate(microphone)?;
     let mut socket = connect_voice_socket(base_url, bearer_token)?;
     socket
         .send(Message::Text(
@@ -213,7 +220,7 @@ fn capture_and_recognize_streaming(
     let mut resampler = MonoPcm16Resampler::new(device_rate, VOICE_SAMPLE_RATE_HZ);
     let mut sent_bytes = 0usize;
     let mut sent_chunks = 0usize;
-    let _recorded_rate = stream_default_microphone(&recording, |audio| {
+    let _recorded_rate = stream_default_microphone(&recording, microphone, |audio| {
         let samples = pcm16_bytes_to_samples(audio);
         let resampled = pcm16_samples_to_bytes(&resampler.push(&samples));
         for chunk in resampled.chunks(MAX_CHUNK) {
@@ -237,46 +244,87 @@ fn capture_and_recognize_streaming(
     receive_voice_result(&mut socket, surface_id)
 }
 
+const VOICE_CONNECT_ATTEMPTS: usize = 3;
+const VOICE_CONNECT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 fn connect_voice_socket(
     base_url: &str,
     bearer_token: Option<&str>,
 ) -> Result<tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>, VoiceError> {
     let url = websocket_url(base_url)?;
     let (host, port, host_header) = voice_socket_endpoint(&url)?;
-    let addresses = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| VoiceError::from(format!("RockServer voice DNS {host}:{port}: {error}")))?
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Err("RockServer voice: не удалось разрешить адрес".into());
-    }
     let mut last_error = None;
-    let mut tcp = None;
-    for address in addresses {
-        match std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
-            Ok(stream) => {
-                tcp = Some(stream);
-                break;
+    for attempt in 0..VOICE_CONNECT_ATTEMPTS {
+        let addresses = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|error| {
+                VoiceError::from(format!("RockServer voice DNS {host}:{port}: {error}"))
+            })?
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            return Err("RockServer voice: не удалось разрешить адрес".into());
+        }
+        let mut tcp = None;
+        let mut last_tcp_error = None;
+        for address in &addresses {
+            match std::net::TcpStream::connect_timeout(address, Duration::from_secs(5)) {
+                Ok(stream) => {
+                    tcp = Some(stream);
+                    break;
+                }
+                Err(error) => last_tcp_error = Some(format!("{address}: {error}")),
             }
-            Err(error) => last_error = Some(format!("{address}: {error}")),
+        }
+        let Some(tcp) = tcp else {
+            let message = format!(
+                "RockServer voice TCP connect {host}:{port}: {}",
+                last_tcp_error.unwrap_or_else(|| "unknown error".to_owned())
+            );
+            if attempt + 1 < VOICE_CONNECT_ATTEMPTS {
+                log::warn!(
+                    "voice websocket connect failed (attempt {}): {message}; retrying",
+                    attempt + 1
+                );
+                last_error = Some(message);
+                std::thread::sleep(VOICE_CONNECT_RETRY_DELAY);
+                continue;
+            }
+            return Err(VoiceError::from(message));
+        };
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let ws_key = tungstenite::handshake::client::generate_key();
+        let request = voice_handshake_request(&url, &host_header, &ws_key, bearer_token)?;
+        match client_tls(request, tcp) {
+            Ok((socket, _)) => {
+                log::info!("voice websocket connected");
+                return Ok(socket);
+            }
+            Err(error) => {
+                let retryable = !matches!(
+                    &error,
+                    tungstenite::handshake::HandshakeError::Failure(
+                        tungstenite::Error::Http(_) | tungstenite::Error::Url(_)
+                    )
+                );
+                let message = format!("RockServer voice handshake: {error}");
+                log::error!(
+                    "voice websocket handshake failed (attempt {}): {error}",
+                    attempt + 1
+                );
+                last_error = Some(message);
+                if !retryable || attempt + 1 >= VOICE_CONNECT_ATTEMPTS {
+                    return Err(VoiceError::from(
+                        last_error.unwrap_or_else(|| "RockServer voice handshake failed".into()),
+                    ));
+                }
+                std::thread::sleep(VOICE_CONNECT_RETRY_DELAY);
+            }
         }
     }
-    let tcp = tcp.ok_or_else(|| {
-        VoiceError::from(format!(
-            "RockServer voice TCP connect {host}:{port}: {}",
-            last_error.unwrap_or_else(|| "unknown error".to_owned())
-        ))
-    })?;
-    let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
-    let ws_key = tungstenite::handshake::client::generate_key();
-    let request = voice_handshake_request(&url, &host_header, &ws_key, bearer_token)?;
-    let (socket, _) = client_tls(request, tcp).map_err(|e| {
-        log::error!("voice websocket handshake failed: {e}");
-        VoiceError::from(format!("RockServer voice handshake: {e}"))
-    })?;
-    log::info!("voice websocket connected");
-    Ok(socket)
+    Err(VoiceError::from(
+        last_error.unwrap_or_else(|| "RockServer voice handshake failed".into()),
+    ))
 }
 
 fn voice_handshake_request(

@@ -1,5 +1,32 @@
 # RockCast tasks
 
+## Microphone picker (2026-12-17)
+
+- User ask: add microphone selection to the app and remember it across restarts.
+- Done:
+  - `src/settings.rs`: persisted `voice_microphone: Option<String>` in `settings.json`; round-trip test.
+  - `src/voice/record.rs`, `src/voice/mod.rs`: `input_microphone_names()`, preferred-device resolution for buffered and streaming capture, fallback to Windows default when the saved device is missing, clear silence error for an explicit choice; `capture_and_recognize` accepts the microphone name.
+  - `src/app/{mod.rs,actions/settings.rs,actions/voice.rs,actions/catalog.rs,ui/header.rs}`, `src/i18n.rs`: cached device list, header microphone menu with default option / missing-device marker / tooltip, immediate persistence, selected microphone passed to voice capture.
+- Checks: `cargo check --lib` clean; `cargo test --lib -j 1` 211 passed (2 pre-existing date-sensitive `personal_data` failures); Clippy clean for changed code.
+
+## Voice search network resilience (2026-12-17)
+
+- User report: search did not work by text or voice; live logs showed intermittent RockServer TLS/TCP timeouts plus failed searches re-inserting the last-played station.
+- Done: pooled HTTP client + 3-attempt retries for RockServer HTTP and voice WebSocket, `StationsFailed` error reporting, playing-only station preservation, narrowed `SESSION_MUTEX`. Tests: 210 passed before microphone work (same 2 pre-existing failures).
+
+## E8b communication language setting (2026-12-17)
+
+- Goal: let RockCast choose the communication language from RockServer's `GET /api/v1/languages`, persist it to the account when authorized (otherwise locally), and use it for text search `locale` and the voice start frame `locale`.
+- Done:
+  - `src/rockserver.rs`: `LanguageSummary` DTO and public `list_languages` client; fake-HTTP tests for parsing/errors.
+  - `src/session/types.rs`, `src/session/client.rs`: `AccountProfile.language`, `AccountLanguage`/`UpdateAccountLanguage` DTOs, Bearer `set_account_language` PUT with token renewal; tests for profile/PUT/null/401-renewal/offline skip.
+  - `src/settings.rs`: persisted `communication_language: Option<String>` with UI-language fallback and round-trip test.
+  - `src/app/actions/settings.rs`: effective-code resolution against fetched languages (including empty successful list -> `en`), label/options helpers, account-language apply/sync, local save + generation-tracked pending account PUT with retry/error state, and header selector state; unit tests for fallback/options/code normalization.
+  - `src/app/mod.rs` (`AccountLanguageSync`): stale-result rejection tests; `communication_languages_loading`/retry flags included in slow repaint.
+  - `src/app/ui/header.rs`, `src/app/messages.rs`, `src/app/actions/{account,catalog,voice}.rs`, `src/app/actions/poll.rs`, `src/app/actions/poll/account.rs`, `src/i18n.rs`: language list load/refresh with 30s retry/backoff, account language save result handling and error banner, header communication-language menu (RU/EN strings), and communication locale wired into text search, missing-station fallback, and voice start.
+- Checks: changed code Clippy-clean with pre-existing toolchain lints allowed; `cargo test --lib` 208 passed (2 pre-existing date-sensitive `personal_data` retention-test failures on 2026-12-17); formatting kept scoped because the repository baseline has pre-existing rustfmt 1.98 diffs in untouched files.
+- Note: `docs/roadmap/ai-provider-architecture.md` E8b status row updated in the rockserver repository; no commits made.
+
 ## Mandatory RockServer audio proxy and PC Cast relay (2026-10-16)
 
 - Both local output and Cast use the authenticated `/api/v1/stations/{id}/stream` RockServer route. Cast always receives a PC LAN relay URL; direct upstream LOAD and its checkbox/configuration are removed.

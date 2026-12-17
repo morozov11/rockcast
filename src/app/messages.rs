@@ -24,6 +24,10 @@ pub(crate) enum UiMsg {
         request_id: u64,
         error: String,
     },
+    StationsFailed {
+        request_id: u64,
+        error: String,
+    },
     DeviceFound(OutputDevice),
     DevicesFinished(String),
     RemoteChromecastDiscovery {
@@ -49,6 +53,12 @@ pub(crate) enum UiMsg {
             crate::session::SessionError,
         >,
     ),
+    LanguagesLoaded(Result<Vec<crate::rockserver::LanguageSummary>, String>),
+    AccountLanguageSaved {
+        generation: u64,
+        code: String,
+        result: Result<bool, crate::session::SessionError>,
+    },
     StationResolved {
         station_id: String,
         result: Result<Station, String>,

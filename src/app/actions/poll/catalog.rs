@@ -24,8 +24,11 @@ impl RockCastApp {
             return;
         }
         let batch_count = list.len();
-        let playing_id = self.playback_station_id.as_deref();
-        let playing_url = self.settings.station_url.as_deref();
+        let (playing_id, playing_url) = playing_station_reference(
+            self.playing,
+            self.playback_station_id.as_deref(),
+            self.settings.station_url.as_deref(),
+        );
         preserve_playing_station(
             playing_id,
             playing_url,
@@ -121,6 +124,17 @@ impl RockCastApp {
         self.loading_more_error = Some(error);
     }
 
+    pub(super) fn handle_stations_failed(&mut self, request_id: u64, error: String) {
+        if request_id != self.station_request_id {
+            return;
+        }
+        self.loading_stations = false;
+        self.loading_more_stations = false;
+        self.loading_more_error = None;
+        self.status = i18n::fmt1(self.lang.t().server_search_error, &error);
+        self.source = format!("RockServer · {error}");
+    }
+
     pub(super) fn handle_station_icon(
         &mut self,
         ctx: &egui::Context,
@@ -192,6 +206,21 @@ impl RockCastApp {
                 }
             }
         }
+    }
+}
+
+/// Only a station that is actually playing (or starting playback) is kept in
+/// refreshed search results; the last played URL from settings must not be
+/// resurrected as a one-item list after a failed search.
+fn playing_station_reference<'a>(
+    playing: bool,
+    playback_station_id: Option<&'a str>,
+    station_url: Option<&'a str>,
+) -> (Option<&'a str>, Option<&'a str>) {
+    if playing {
+        (playback_station_id, station_url)
+    } else {
+        (None, None)
     }
 }
 
@@ -326,6 +355,24 @@ mod tests {
 
         assert_eq!(list.len(), 1);
         assert_eq!(total, Some(10));
+    }
+
+    #[test]
+    fn configured_last_station_is_not_preserved_when_stopped() {
+        let (playing_id, playing_url) = playing_station_reference(
+            false,
+            Some("st-1"),
+            Some("http://stream.test/1"),
+        );
+        assert_eq!(playing_id, None);
+        assert_eq!(playing_url, None);
+        let (playing_id, playing_url) = playing_station_reference(
+            true,
+            Some("st-1"),
+            Some("http://stream.test/1"),
+        );
+        assert_eq!(playing_id, Some("st-1"));
+        assert_eq!(playing_url, Some("http://stream.test/1"));
     }
 
     #[test]

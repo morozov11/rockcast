@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use crate::{
-    i18n::Lang,
     output::scan_streaming,
     rockserver::RuntimeConfig,
     stations::Station,
@@ -81,6 +80,7 @@ fn resolve_missing_station(
     config: &RuntimeConfig,
     station_id: &str,
     name: &str,
+    locale: &str,
 ) -> Result<Station, String> {
     // 1. Direct ID lookup on RockServer
     if let Ok(station) = crate::rockserver::get_station(config, station_id) {
@@ -94,7 +94,13 @@ fn resolve_missing_station(
         .collect();
     let clean_query = clean_query.split_whitespace().collect::<Vec<_>>().join(" ");
     if !clean_query.is_empty() {
-        for locale in ["ru", "en"] {
+        let mut locales = vec![locale];
+        for fallback in ["ru", "en"] {
+            if !locales.contains(&fallback) {
+                locales.push(fallback);
+            }
+        }
+        for locale in locales {
             if let Ok(batch) = crate::rockserver::search(config, &clean_query, locale, 20, 0) {
                 let matched = match_station_candidate(&batch.stations, name, station_id);
                 if let Some(station) = matched {
@@ -128,10 +134,11 @@ impl RockCastApp {
         let rockserver = self.rockserver.clone();
         let request_id = station_id.to_owned();
         let name = name.to_owned();
+        let locale = self.effective_communication_language();
         if self
             .background
             .spawn(move |_cancel| {
-                let result = resolve_missing_station(&rockserver, &request_id, &name);
+                let result = resolve_missing_station(&rockserver, &request_id, &name, &locale);
                 let _ = ui_tx.send(UiMsg::StationResolved {
                     station_id: request_id,
                     result,
@@ -151,6 +158,8 @@ impl RockCastApp {
             return;
         }
         self.bootstrapped = true;
+        self.refresh_microphones();
+        self.load_communication_languages();
         self.refresh_stations();
         self.refresh_devices();
         self.ensure_account_loaded();
@@ -178,7 +187,7 @@ impl RockCastApp {
             self.status = self.lang.t().loading_stations_status.into();
         }
         let tx = self.ui_tx.clone();
-        let lang = self.lang;
+        let locale = self.effective_communication_language();
         let rockserver = self.rockserver.clone();
         let query = query.trim().to_owned();
         self.active_search_query = if query.is_empty() {
@@ -192,12 +201,8 @@ impl RockCastApp {
                 if cancel.is_cancelled() {
                     return;
                 }
-                let locale = match lang {
-                    Lang::Ru => "ru",
-                    Lang::En => "en",
-                };
                 if !query.is_empty() {
-                    match crate::rockserver::search(&rockserver, &query, locale, 20, 0) {
+                    match crate::rockserver::search(&rockserver, &query, &locale, 20, 0) {
                         Ok(batch) => {
                             if cancel.is_cancelled() {
                                 return;
@@ -225,14 +230,9 @@ impl RockCastApp {
                             if cancel.is_cancelled() {
                                 return;
                             }
-                            let _ = tx.send(UiMsg::Stations {
-                                list: Vec::new(),
-                                source: format!("RockServer · {e}"),
+                            let _ = tx.send(UiMsg::StationsFailed {
                                 request_id,
-                                finished: true,
-                                total: Some(0),
-                                has_more: false,
-                                catalog_cursor: None,
+                                error: e,
                             });
                             return;
                         }
@@ -261,14 +261,9 @@ impl RockCastApp {
                         if cancel.is_cancelled() {
                             return;
                         }
-                        let _ = tx.send(UiMsg::Stations {
-                            list: Vec::new(),
-                            source: format!("RockServer · {e}"),
+                        let _ = tx.send(UiMsg::StationsFailed {
                             request_id,
-                            finished: true,
-                            total: Some(0),
-                            has_more: false,
-                            catalog_cursor: None,
+                            error: e,
                         });
                     }
                 }
@@ -291,7 +286,7 @@ impl RockCastApp {
         self.loading_more_stations = true;
         self.loading_more_error = None;
         let tx = self.ui_tx.clone();
-        let lang = self.lang;
+        let locale = self.effective_communication_language();
         let rockserver = self.rockserver.clone();
         if self
             .background
@@ -327,11 +322,7 @@ impl RockCastApp {
                         }
                     }
                 } else {
-                    let locale = match lang {
-                        Lang::Ru => "ru",
-                        Lang::En => "en",
-                    };
-                    match crate::rockserver::search(&rockserver, &query, locale, 20, offset) {
+                    match crate::rockserver::search(&rockserver, &query, &locale, 20, offset) {
                         Ok(batch) => {
                             if cancel.is_cancelled() {
                                 return;

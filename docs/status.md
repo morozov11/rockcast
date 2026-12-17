@@ -1,5 +1,28 @@
 # RockCast status
 
+## Microphone picker (2026-12-17)
+
+- Added persisted `AppSettings.voice_microphone: Option<String>` (`settings.json`, `None` = Windows default) with a round-trip test.
+- Added `voice::input_microphone_names()` and a header `Микрофон: <device>` / `Microphone: <device>` menu (RU/EN strings) with a Windows-default option, device list refresh at startup and on open, missing-device marker and tooltip; selection is saved immediately.
+- `capture_and_recognize` now accepts the selected microphone name and uses it for both buffered and streaming capture. A missing saved device falls back to the Windows default with a warning, an explicitly selected silent device reports a clear error, and the default auto-probe still skips digital-silence devices.
+- Live diagnosis: text search worked (`nightwish` returned 2 stations); the voice log showed `ambient=0`, pre-speech timeout and 144,960 bytes of digital silence because the Windows default input (`NUX AXON-3`) was silent. Selecting the working microphone (e.g. the Intel Smart Sound array) fixes capture.
+- Checks: `cargo check --lib` clean; `cargo test --lib -j 1` 211 passed (2 pre-existing date-sensitive `personal_data` failures); changed code Clippy-clean with pre-existing toolchain lints allowed.
+
+## Voice search network resilience (2026-12-17)
+
+- RockServer search/catalogue/account HTTP requests share one pooled `reqwest::blocking::Client` (`rockserver::http_client()`) and retry transport failures up to 3 times; voice WebSocket connect/handshake retries 3 times, mitigating intermittent TLS/TCP timeouts to `rockplatform.win`.
+- Search and catalogue errors emit `UiMsg::StationsFailed` and show `server_search_error` instead of replacing results with the last-played station; `preserve_playing_station` keeps the saved station only while it is actually playing.
+- Narrowed `SESSION_MUTEX` so profile/device/language network calls do not block voice token lookup.
+- Tests: `rockserver::tests::search_retries_transient_transport_failure` and `playing_station_reference` tests; `cargo test --lib` 210 passed before microphone work (same 2 pre-existing failures).
+
+## E8b communication language setting (2026-12-17)
+
+- Added RockServer language discovery: public `GET /api/v1/languages` (`rockserver::list_languages`, `LanguageSummary { code, display_name }`), loaded in the background at startup and on account refresh; while unavailable the header selector falls back to `ru`/`en`. A failed load retries every 30 seconds and forces UI repaint while loading/retrying; an empty successful list resolves to the server default `en`.
+- Added account persistence contract in `session::AccountClient`: Bearer `PUT /api/v1/account/language` (`set_account_language`) with stale-token renewal and a no-request `Ok(false)` path when not paired; `AccountProfile` reads the optional `language` field returned by `/api/v1/account/profile`.
+- Added `AppSettings.communication_language: Option<String>` persisted in `settings.json`; unset follows the UI language (`ru`/`en`), and a saved code missing from the fetched server list falls back to the UI language or first published language. On account load a server-provided language is applied locally; an explicit local preference is pushed when the account has no language yet. Account updates are tracked with a request generation and pending desired code: stale responses are ignored, failed saves keep local state, show an account error banner/status, and are retried on the next successful account load instead of being overwritten by a refresh.
+- Header now has a communication-language menu (RU/EN i18n strings) displaying `Общение: <display_name>` / `Voice & search: <display_name>`. Text search (`search_stations`, `load_more_stations`, missing-station fallback) and the voice start frame (`start_voice`) send the effective communication code as `locale`; the hardcoded voice `ru-RU` is removed.
+- Checks: changed code passes strict Clippy when the 16 pre-existing lints from the installed 1.98 toolchain are allowed; `cargo test --lib` 208 passed, 2 pre-existing date-sensitive `personal_data` tests fail because fixtures dated 2026-09-01/25 exceed the 90-day retention relative to 2026-12-17. New tests cover `/api/v1/languages` parsing/errors, profile language, account language PUT Bearer/null/renewal contract, settings round-trip/fallback, effective-language and label-option fallbacks, and stale-result handling in pending account sync. Repository baseline has pre-existing `rustfmt` 1.98 diffs in untouched files, so formatting was kept scoped to the change.
+
 ## Server-driven catalog and RockServer-only WebP icons (2026-10-22)
 
 - Catalog loading transitioned to direct RockServer fetch (`rockserver::load_catalogue`), matching the architecture of `rock-esp32` and `rockmobile`.

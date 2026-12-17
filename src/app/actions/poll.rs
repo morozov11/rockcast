@@ -74,6 +74,9 @@ impl RockCastApp {
             UiMsg::MoreStationsFailed { request_id, error } => {
                 self.handle_more_stations_failed(request_id, error);
             }
+            UiMsg::StationsFailed { request_id, error } => {
+                self.handle_stations_failed(request_id, error);
+            }
             UiMsg::StationIcon { request_key, image } => {
                 self.handle_station_icon(ctx, request_key, image);
             }
@@ -85,6 +88,14 @@ impl RockCastApp {
             UiMsg::VoiceResult(result) => self.handle_voice_result(result),
             UiMsg::PairingStarted { name, result } => self.handle_pairing_started(name, result),
             UiMsg::AccountLoaded(result) => self.handle_account_loaded(result),
+            UiMsg::LanguagesLoaded(result) => self.handle_languages_loaded(result),
+            UiMsg::AccountLanguageSaved {
+                generation,
+                code,
+                result,
+            } => {
+                self.handle_account_language_saved(generation, code, result);
+            }
             UiMsg::StationResolved {
                 station_id,
                 result,

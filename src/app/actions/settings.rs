@@ -4,9 +4,226 @@ use std::time::{Duration, Instant};
 
 use crate::i18n::Lang;
 
-use super::super::RockCastApp;
+use super::super::{RockCastApp, messages::UiMsg};
+
+fn normalize_communication_language(code: &str) -> Option<String> {
+    let code = code.trim();
+    (!code.is_empty()).then(|| code.to_ascii_lowercase())
+}
+
+fn normalize_microphone_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+fn short_microphone_name(name: &str) -> String {
+    const MAX_CHARS: usize = 24;
+    let name = name.trim();
+    let mut chars = name.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn resolve_effective_communication_language(
+    saved: &str,
+    ui_lang: Lang,
+    languages: &[crate::rockserver::LanguageSummary],
+    loaded: bool,
+) -> String {
+    if loaded && languages.is_empty() {
+        return "en".to_owned();
+    }
+    if languages.is_empty() || languages.iter().any(|language| language.code == saved) {
+        return saved.to_owned();
+    }
+    let ui_code = match ui_lang {
+        Lang::Ru => "ru",
+        Lang::En => "en",
+    };
+    if languages.iter().any(|language| language.code == ui_code) {
+        return ui_code.to_owned();
+    }
+    languages[0].code.clone()
+}
+
+fn communication_language_options_for(
+    languages: &[crate::rockserver::LanguageSummary],
+) -> Vec<(String, String)> {
+    if languages.is_empty() {
+        return vec![
+            ("ru".into(), Lang::Ru.native_name().into()),
+            ("en".into(), Lang::En.native_name().into()),
+        ];
+    }
+    languages
+        .iter()
+        .map(|language| (language.code.clone(), language.display_name.clone()))
+        .collect()
+}
 
 impl RockCastApp {
+    /// Effective communication language code for text search and voice.
+    /// Unset settings follow the UI language; a saved code that is missing from
+    /// the fetched server list falls back to the UI language or the first
+    /// published language.
+    pub(in crate::app) fn effective_communication_language(&self) -> String {
+        let saved = self.settings.effective_communication_language(self.lang);
+        resolve_effective_communication_language(
+            &saved,
+            self.lang,
+            &self.communication_languages,
+            self.communication_languages_loaded,
+        )
+    }
+
+    pub(in crate::app) fn communication_language_options(&self) -> Vec<(String, String)> {
+        communication_language_options_for(&self.communication_languages)
+    }
+
+    pub(in crate::app) fn communication_language_label(&self) -> String {
+        let code = self.effective_communication_language();
+        self.communication_language_options()
+            .into_iter()
+            .find_map(|(option, label)| (option == code).then_some(label))
+            .unwrap_or(code)
+    }
+
+    pub(in crate::app) fn configured_communication_language(&self) -> Option<String> {
+        self.settings
+            .communication_language
+            .as_deref()
+            .and_then(normalize_communication_language)
+    }
+
+    pub(in crate::app) fn apply_account_communication_language(&mut self, language: Option<&str>) {
+        let Some(code) = language.and_then(normalize_communication_language) else {
+            return;
+        };
+        if self.settings.communication_language.as_deref() == Some(code.as_str()) {
+            return;
+        }
+        log::info!("account communication language applied locally: {code}");
+        self.settings.communication_language = Some(code);
+        self.mark_settings_dirty();
+        self.persist_settings_if_needed(true);
+    }
+
+    pub(in crate::app) fn refresh_microphones(&mut self) {
+        self.microphone_devices = crate::voice::input_microphone_names();
+        log::info!(
+            "voice input devices refreshed: count={} devices={:?}",
+            self.microphone_devices.len(),
+            self.microphone_devices
+        );
+    }
+
+    /// Label shown in the header microphone menu (shortened device name or default).
+    pub(in crate::app) fn microphone_label(&self) -> String {
+        match self
+            .settings
+            .voice_microphone
+            .as_deref()
+            .and_then(normalize_microphone_name)
+        {
+            Some(name) => short_microphone_name(&name),
+            None => self.lang.t().microphone_default_short.to_owned(),
+        }
+    }
+
+    pub(in crate::app) fn set_voice_microphone(&mut self, name: Option<String>) {
+        let normalized = name.as_deref().and_then(normalize_microphone_name);
+        if self.settings.voice_microphone == normalized {
+            return;
+        }
+        log::info!(
+            "voice microphone selected: {}",
+            normalized.as_deref().unwrap_or("<windows default>")
+        );
+        self.settings.voice_microphone = normalized;
+        self.mark_settings_dirty();
+        self.persist_settings_if_needed(true);
+    }
+
+    pub(in crate::app) fn set_communication_language(&mut self, code: String) {
+        let Some(code) = normalize_communication_language(&code) else {
+            return;
+        };
+        if self.settings.communication_language.as_deref() == Some(code.as_str()) {
+            return;
+        }
+        self.settings.communication_language = Some(code.clone());
+        self.mark_settings_dirty();
+        self.persist_settings_if_needed(true);
+        log::info!("communication language selected: {code}");
+        if !crate::app::account_session_active(&self.account_state) {
+            self.account_language_sync.clear();
+            return;
+        }
+        self.spawn_account_language_sync(code);
+    }
+
+    pub(in crate::app) fn spawn_account_language_sync(&mut self, code: String) {
+        let generation = self.account_language_sync.request(code.clone());
+        match &mut self.account_state {
+            crate::app::AccountUiState::Connected { context, .. }
+            | crate::app::AccountUiState::ConnectedFirstTime { context } => {
+                context.profile.language = Some(code.clone());
+            }
+            _ => {}
+        }
+        let tx = self.ui_tx.clone();
+        let rockserver = self.rockserver.clone();
+        let result_code = code.clone();
+        if self
+            .background
+            .spawn(move |_| {
+                let client = crate::session::AccountClient::new(
+                    rockserver,
+                    crate::session::OsCredentialStore,
+                );
+                let result = client.set_account_language(Some(&result_code));
+                let _ = tx.send(UiMsg::AccountLanguageSaved {
+                    generation,
+                    code: result_code,
+                    result,
+                });
+            })
+            .is_err()
+        {
+            log::warn!("account communication language save skipped: background runtime busy");
+            self.status = self.lang.t().background_busy.into();
+        }
+    }
+
+    /// Retries a pending account language update or pushes an explicit local
+    /// preference to an account that has no language configured yet.
+    pub(in crate::app) fn sync_account_language_after_account_load(&mut self) {
+        if !crate::app::account_session_active(&self.account_state) {
+            return;
+        }
+        if let Some(pending) = self.account_language_sync.pending().map(str::to_owned) {
+            self.spawn_account_language_sync(pending);
+            return;
+        }
+        let Some(configured) = self.configured_communication_language() else {
+            return;
+        };
+        let server_language_missing = match &self.account_state {
+            crate::app::AccountUiState::Connected { context, .. }
+            | crate::app::AccountUiState::ConnectedFirstTime { context } => {
+                context.profile.language.is_none()
+            }
+            _ => false,
+        };
+        if server_language_missing {
+            self.spawn_account_language_sync(configured);
+        }
+    }
+
     pub(in crate::app) fn restore_station_selection(&mut self) {
         self.selected_station = resolve_station_selection(
             self.playback_station_id.as_deref(),
@@ -138,7 +355,15 @@ pub(crate) fn resolve_station_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rockserver::LanguageSummary;
     use crate::stations::Station;
+
+    fn language(code: &str, display_name: &str) -> LanguageSummary {
+        LanguageSummary {
+            code: code.into(),
+            display_name: display_name.into(),
+        }
+    }
 
     fn test_station(id: &str, url: &str) -> Station {
         Station::from_primary(
@@ -200,5 +425,62 @@ mod tests {
 
         let result = resolve_station_selection(None, None, Some(0), &stations);
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn effective_communication_language_falls_back_to_ui_then_first_published() {
+        let languages = vec![language("de", "Deutsch"), language("en", "English")];
+        assert_eq!(
+            resolve_effective_communication_language("en", Lang::Ru, &languages, true),
+            "en"
+        );
+        assert_eq!(
+            resolve_effective_communication_language("ru", Lang::Ru, &languages, true),
+            "de"
+        );
+
+        let languages = vec![language("ru", "Русский"), language("en", "English")];
+        assert_eq!(
+            resolve_effective_communication_language("de", Lang::En, &languages, true),
+            "en"
+        );
+        assert_eq!(
+            resolve_effective_communication_language("en", Lang::Ru, &[], false),
+            "en"
+        );
+        assert_eq!(
+            resolve_effective_communication_language("ru", Lang::Ru, &[], false),
+            "ru"
+        );
+        assert_eq!(
+            resolve_effective_communication_language("ru", Lang::Ru, &[], true),
+            "en"
+        );
+    }
+
+    #[test]
+    fn communication_language_options_use_fallback_only_without_server_list() {
+        assert_eq!(
+            communication_language_options_for(&[]),
+            vec![
+                ("ru".to_string(), "Русский".to_string()),
+                ("en".to_string(), "English".to_string()),
+            ]
+        );
+        let languages = vec![language("en", "English"), language("ru", "Русский")];
+        assert_eq!(
+            communication_language_options_for(&languages),
+            vec![
+                ("en".to_string(), "English".to_string()),
+                ("ru".to_string(), "Русский".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn communication_language_codes_are_trimmed_and_lowercased() {
+        assert_eq!(normalize_communication_language(" EN "), Some("en".into()));
+        assert_eq!(normalize_communication_language("   "), None);
+        assert_eq!(normalize_communication_language(""), None);
     }
 }

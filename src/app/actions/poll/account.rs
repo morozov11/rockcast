@@ -31,6 +31,70 @@ impl RockCastApp {
         }
     }
 
+    pub(super) fn handle_languages_loaded(
+        &mut self,
+        result: Result<Vec<crate::rockserver::LanguageSummary>, String>,
+    ) {
+        self.communication_languages_loading = false;
+        match result {
+            Ok(languages) => {
+                log::info!("communication languages loaded: count={}", languages.len());
+                self.communication_languages = languages;
+                self.communication_languages_loaded = true;
+                self.communication_languages_retry_at = None;
+            }
+            Err(error) => {
+                log::warn!("communication languages load failed: {error}");
+                self.schedule_communication_languages_retry();
+            }
+        }
+    }
+
+    pub(super) fn handle_account_language_saved(
+        &mut self,
+        generation: u64,
+        code: String,
+        result: Result<bool, SessionError>,
+    ) {
+        if !self.account_language_sync.accepts(generation, &code) {
+            return;
+        }
+        match result {
+            Ok(true) => {
+                self.account_language_sync.complete();
+                log::info!("account communication language saved: code={code}");
+                let failed = self.lang.t().account_language_save_failed;
+                if let AccountUiState::Connected { banner, .. } = &mut self.account_state {
+                    if banner.as_deref() == Some(failed) {
+                        *banner = None;
+                    }
+                }
+            }
+            Ok(false) => {
+                self.account_language_sync.complete();
+                log::warn!("account communication language save skipped: not paired");
+            }
+            Err(error) => {
+                if error == SessionError::Rejected {
+                    self.account_language_sync.complete();
+                    log::warn!("account communication language rejected by server");
+                    if self.settings.communication_language.as_deref() == Some(code.as_str()) {
+                        self.settings.communication_language = None;
+                        self.mark_settings_dirty();
+                        self.persist_settings_if_needed(true);
+                    }
+                } else {
+                    log::warn!("account communication language save failed: {error}");
+                }
+                let message = self.lang.t().account_language_save_failed;
+                self.status = message.into();
+                if let AccountUiState::Connected { banner, .. } = &mut self.account_state {
+                    *banner = Some(message.into());
+                }
+            }
+        }
+    }
+
     pub(super) fn handle_account_loaded(
         &mut self,
         result: Result<Option<(AccountProfile, Vec<Device>)>, SessionError>,
@@ -40,6 +104,7 @@ impl RockCastApp {
         if matches!(self.account_state, AccountUiState::Waiting { .. }) {
             return;
         }
+        let loaded_session = matches!(result.as_ref(), Ok(Some(_)));
         let preserve_first_time =
             matches!(self.account_state, AccountUiState::ConnectedFirstTime { .. });
         let loading_account = matches!(
@@ -61,6 +126,9 @@ impl RockCastApp {
                     "account session loaded for device {}",
                     profile.device_display_name
                 );
+                if self.account_language_sync.pending().is_none() {
+                    self.apply_account_communication_language(profile.language.as_deref());
+                }
                 let context = AccountContext { profile, devices };
                 if preserve_first_time {
                     AccountUiState::ConnectedFirstTime { context }
@@ -107,7 +175,12 @@ impl RockCastApp {
             },
         };
         if account_session_active(&self.account_state) {
+            if loaded_session {
+                self.sync_account_language_after_account_load();
+            }
             self.schedule_personal_sync();
+        } else if matches!(self.account_state, AccountUiState::Disconnected { .. }) {
+            self.account_language_sync.clear();
         }
     }
 
@@ -130,6 +203,7 @@ impl RockCastApp {
             Ok(profile) => {
                 self.account_load_started = false;
                 self.account_refreshing = false;
+                self.account_language_sync.clear();
                 self.account_state = AccountUiState::ConnectedFirstTime {
                     context: AccountContext {
                         profile,

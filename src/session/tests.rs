@@ -1,6 +1,6 @@
 use std::{
     io::{Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::Mutex,
     thread,
     time::Duration,
@@ -115,38 +115,61 @@ fn pairing_poll_stops_only_for_cancel_or_deadline() {
     );
 }
 
-fn server(status: u16, body: &'static str) -> (String, thread::JoinHandle<String>) {
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut chunk = [0; 1024];
+    while let Ok(read) = stream.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header = String::from_utf8_lossy(&request[..end]);
+            let length = header
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
+fn write_response(stream: &mut TcpStream, status: u16, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+}
+
+fn server_sequence(
+    responses: Vec<(u16, &'static str)>,
+) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let thread = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0; 1024];
-        while let Ok(read) = stream.read(&mut chunk) {
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&chunk[..read]);
-            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                let header = String::from_utf8_lossy(&request[..end]);
-                let length = header
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Content-Length: "))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(0);
-                if request.len() >= end + 4 + length {
-                    break;
-                }
-            }
+        let mut requests = Vec::with_capacity(responses.len());
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            requests.push(read_request(&mut stream));
+            write_response(&mut stream, status, body);
         }
-        let response = format!(
-            "HTTP/1.1 {status} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).unwrap();
-        String::from_utf8_lossy(&request).into_owned()
+        requests
     });
     (format!("http://{address}"), thread)
+}
+
+fn server(status: u16, body: &'static str) -> (String, thread::JoinHandle<String>) {
+    let (url, thread) = server_sequence(vec![(status, body)]);
+    let thread = thread::spawn(move || {
+        let mut requests = thread.join().unwrap();
+        requests.pop().unwrap()
+    });
+    (url, thread)
 }
 
 fn client(url: String, store: Memory) -> AccountClient<Memory> {
@@ -310,6 +333,70 @@ fn device_session_reuses_the_durable_credential() {
     assert!(request.contains("/api/v1/auth/device-session"));
     assert!(request.contains(r#""device_id":"device""#));
     assert!(request.contains(r#""device_secret""#));
+}
+
+#[test]
+fn profile_exposes_account_communication_language() {
+    let body = r#"{"user_id":"user","session_id":"session","device_id":"device","account_display_name":"account","created_at":"2026-01-01T00:00:00Z","device_display_name":"DESKTOP","device_type":"windows","device_created_at":"2026-01-01T00:00:00Z","last_seen_at":null,"language":"en"}"#;
+    let (url, server) = server(200, body);
+    let store = Memory(Mutex::new(Some(stored_credentials("fresh-access-token"))));
+    let profile = client(url, store).profile().unwrap();
+    assert_eq!(profile.language.as_deref(), Some("en"));
+    let request = server.join().unwrap();
+    assert!(request.starts_with("GET /api/v1/account/profile"));
+    assert!(request.to_ascii_lowercase().contains("authorization: bearer fresh-access-token"));
+}
+
+#[test]
+fn account_language_put_uses_bearer_contract() {
+    let (url, put_server) = server(200, r#"{"language":"en"}"#);
+    let store = Memory(Mutex::new(Some(stored_credentials("fresh-access-token"))));
+    assert!(client(url, store).set_account_language(Some("en")).unwrap());
+    let request = put_server.join().unwrap();
+    assert!(request.starts_with("PUT /api/v1/account/language"));
+    assert!(request.to_ascii_lowercase().contains("authorization: bearer fresh-access-token"));
+    assert!(request.contains(r#"{"language":"en"}"#));
+}
+
+#[test]
+fn account_language_put_clears_with_null_payload() {
+    let (url, put_server) = server(200, r#"{"language":null}"#);
+    let store = Memory(Mutex::new(Some(stored_credentials("fresh-access-token"))));
+    assert!(client(url, store).set_account_language(None).unwrap());
+    let request = put_server.join().unwrap();
+    assert!(request.starts_with("PUT /api/v1/account/language"));
+    assert!(request.contains(r#"{"language":null}"#));
+}
+
+#[test]
+fn account_language_put_renews_token_once_after_unauthorized() {
+    let (url, put_server) = server_sequence(vec![
+        (401, r#"{"error":"unauthorized"}"#),
+        (
+            200,
+            r#"{"access_token":"cccccccccccccccc","access_expires_at":"2030-01-01T12:00:00Z"}"#,
+        ),
+        (200, r#"{"language":"en"}"#),
+    ]);
+    let store = Memory(Mutex::new(Some(stored_credentials("old-access-token"))));
+    assert!(client(url, store).set_account_language(Some("en")).unwrap());
+    let requests = put_server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("PUT /api/v1/account/language"));
+    assert!(requests[1].starts_with("POST /api/v1/auth/device-session"));
+    assert!(requests[2].starts_with("PUT /api/v1/account/language"));
+    assert!(
+        requests[2]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer cccccccccccccccc")
+    );
+    assert!(requests[2].contains(r#"{"language":"en"}"#));
+}
+
+#[test]
+fn account_language_update_skips_request_without_credentials() {
+    let account_client = client("http://127.0.0.1:9".into(), Memory(Mutex::new(None)));
+    assert!(!account_client.set_account_language(Some("ru")).unwrap());
 }
 
 #[test]

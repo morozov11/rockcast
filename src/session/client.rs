@@ -7,8 +7,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use crate::rockserver::RuntimeConfig;
 use super::storage::{CredentialStore, OsCredentialStore};
 use super::types::{
-    AccountProfile, Completion, Device, DeviceList, DeviceSession, NativeCredentials, PairingPoll,
-    PairingRequest, PairingCompletionRequest, SessionError,
+    AccountLanguage, AccountProfile, Completion, Device, DeviceList, DeviceSession,
+    NativeCredentials, PairingPoll, PairingRequest, PairingCompletionRequest, SessionError,
+    UpdateAccountLanguage,
 };
 
 /// Serializes access-token issuance within one RockCast process.
@@ -41,10 +42,7 @@ impl<S: CredentialStore> AccountClient<S> {
         method: reqwest::Method,
         route: &str,
     ) -> Result<reqwest::blocking::RequestBuilder, SessionError> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| SessionError::Unavailable)?;
+        let client = crate::rockserver::http_client().map_err(|_| SessionError::Unavailable)?;
         Ok(client.request(
             method,
             format!("{}{}", self.config.base_url().trim_end_matches('/'), route),
@@ -140,6 +138,7 @@ impl<S: CredentialStore> AccountClient<S> {
                 account_display_name: result.account_display_name,
                 device_display_name: result.device_display_name,
                 device_type: result.device_type,
+                language: None,
             },
             credentials,
         ))
@@ -279,23 +278,77 @@ impl<S: CredentialStore> AccountClient<S> {
     pub(crate) fn load_account_session(
         &self,
     ) -> Result<Option<(AccountProfile, Vec<Device>)>, SessionError> {
-        let _guard = SESSION_MUTEX
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !self.has_credentials()? {
-            return Ok(None);
+        {
+            let _guard = SESSION_MUTEX
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !self.has_credentials()? {
+                return Ok(None);
+            }
+            self.ensure_fresh_access_token_without_lock()?;
         }
-        let _credentials = self.ensure_fresh_access_token_without_lock()?;
         match self
             .profile()
             .and_then(|profile| self.devices().map(|devices| Some((profile, devices))))
         {
             Ok(session) => Ok(session),
             Err(SessionError::Unauthorized) => {
-                self.issue_device_session_without_lock().and_then(|_| {
-                    let profile = self.profile()?;
-                    let devices = self.devices()?;
-                    Ok(Some((profile, devices)))
+                {
+                    let _guard = SESSION_MUTEX
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    self.issue_device_session_without_lock()?;
+                }
+                let profile = self.profile()?;
+                let devices = self.devices()?;
+                Ok(Some((profile, devices)))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Persists the account communication language when this device has stored
+    /// credentials. Returns `Ok(false)` without a request when not paired.
+    pub(crate) fn set_account_language(
+        &self,
+        language: Option<&str>,
+    ) -> Result<bool, SessionError> {
+        {
+            let _guard = SESSION_MUTEX
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if !self.has_credentials()? {
+                return Ok(false);
+            }
+            self.ensure_fresh_access_token_without_lock()?;
+        }
+        let update = || -> Result<AccountLanguage, SessionError> {
+            self.json(
+                self.authorized(reqwest::Method::PUT, "/api/v1/account/language")?
+                    .json(&UpdateAccountLanguage { language }),
+            )
+        };
+        match update() {
+            Ok(saved) => {
+                log::info!(
+                    "account communication language updated: configured={}",
+                    saved.language.is_some()
+                );
+                Ok(true)
+            }
+            Err(SessionError::Unauthorized) => {
+                {
+                    let _guard = SESSION_MUTEX
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    self.issue_device_session_without_lock()?;
+                }
+                update().map(|saved| {
+                    log::info!(
+                        "account communication language updated: configured={}",
+                        saved.language.is_some()
+                    );
+                    true
                 })
             }
             Err(error) => Err(error),

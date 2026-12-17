@@ -1,7 +1,10 @@
 //! Bounded RockServer HTTP search client; microphone streaming is layered separately.
 use crate::stations::Station;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{
+    sync::OnceLock,
+    time::Duration,
+};
 
 /// Public RockServer used by official RockCast releases.
 pub(crate) const PRODUCTION_BASE_URL: &str = "https://rockplatform.win";
@@ -115,6 +118,92 @@ impl RuntimeConfig {
     }
 }
 
+/// Shared RockServer HTTP client so requests reuse pooled TLS connections
+/// instead of performing a fresh DNS/TCP/TLS handshake per search or refresh.
+pub(crate) fn http_client() -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .map_err(|_| "RockServer HTTP client failed".to_owned())
+        })
+        .clone()
+}
+
+const HTTP_REQUEST_ATTEMPTS: usize = 3;
+
+/// Retries transient transport failures (connect/TLS stalls, connection resets)
+/// before reporting the server unavailable. HTTP error responses are not retried.
+fn send_with_retry<F>(mut build: F) -> Result<reqwest::blocking::Response, String>
+where
+    F: FnMut(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
+{
+    let client = http_client()?;
+    let mut last_error = String::new();
+    for attempt in 0..HTTP_REQUEST_ATTEMPTS {
+        match build(&client).send() {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                last_error = format!("RockServer is unavailable: {error}");
+                if attempt + 1 < HTTP_REQUEST_ATTEMPTS {
+                    log::debug!(
+                        "RockServer request failed (attempt {}): {last_error}",
+                        attempt + 1
+                    );
+                    std::thread::sleep(Duration::from_millis(200 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// One published communication language from `GET /api/v1/languages`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct LanguageSummary {
+    pub(crate) code: String,
+    pub(crate) display_name: String,
+}
+
+#[derive(Deserialize)]
+struct LanguageListResponse {
+    languages: Vec<LanguageSummary>,
+}
+
+/// Lists communication languages published by RockServer (`GET /api/v1/languages`).
+pub(crate) fn list_languages(config: &RuntimeConfig) -> Result<Vec<LanguageSummary>, String> {
+    let base = config.base_url().trim().trim_end_matches('/');
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err("RockServer URL must start with http:// or https://".into());
+    }
+    let response = send_with_retry(|client| {
+        let mut request = client.get(format!("{base}/api/v1/languages"));
+        if let Some(token) = config.bearer_token() {
+            request = request.bearer_auth(token);
+        }
+        request
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "RockServer returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let body: LanguageListResponse = response
+        .json()
+        .map_err(|_| "RockServer returned invalid languages JSON".to_owned())?;
+    Ok(body
+        .languages
+        .into_iter()
+        .filter_map(|mut language| {
+            language.code = language.code.trim().to_ascii_lowercase();
+            (!language.code.is_empty()).then_some(language)
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SearchBatch {
     pub stations: Vec<Station>,
@@ -134,24 +223,20 @@ pub(crate) fn search(
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("RockServer URL must start with http:// or https://".into());
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|_| "RockServer HTTP client failed".to_owned())?;
-    let mut request = client
-        .post(format!("{base}/api/v1/search"))
-        .json(&SearchRequest {
-            query,
-            locale,
-            limit,
-            offset,
-        });
-    if let Some(token) = config.bearer_token() {
-        request = request.bearer_auth(token);
-    }
-    let response = request
-        .send()
-        .map_err(|e| format!("RockServer is unavailable: {e}"))?;
+    let response = send_with_retry(|client| {
+        let mut request = client
+            .post(format!("{base}/api/v1/search"))
+            .json(&SearchRequest {
+                query,
+                locale,
+                limit,
+                offset,
+            });
+        if let Some(token) = config.bearer_token() {
+            request = request.bearer_auth(token);
+        }
+        request
+    })?;
     if !response.status().is_success() {
         return Err(format!(
             "RockServer returned HTTP {}",
@@ -201,17 +286,13 @@ pub(crate) fn get_station(config: &RuntimeConfig, station_id: &str) -> Result<St
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("RockServer URL must start with http:// or https://".into());
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|_| "RockServer HTTP client failed".to_owned())?;
-    let mut request = client.get(format!("{base}/api/v1/catalog/stations/{station_id}"));
-    if let Some(token) = config.bearer_token() {
-        request = request.bearer_auth(token);
-    }
-    let response = request
-        .send()
-        .map_err(|e| format!("RockServer is unavailable: {e}"))?;
+    let response = send_with_retry(|client| {
+        let mut request = client.get(format!("{base}/api/v1/catalog/stations/{station_id}"));
+        if let Some(token) = config.bearer_token() {
+            request = request.bearer_auth(token);
+        }
+        request
+    })?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(format!("Station '{station_id}' was not found on server"));
     }
@@ -256,10 +337,6 @@ pub(crate) fn list_catalog(
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err("RockServer URL must start with http:// or https://".into());
     }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|_| "RockServer HTTP client failed".to_owned())?;
     let mut url = format!("{base}/api/v1/catalog/stations?limit={limit}");
     if let Some(c) = cursor {
         let trimmed = c.trim();
@@ -276,13 +353,13 @@ pub(crate) fn list_catalog(
             url.push_str(&format!("&cursor={encoded}"));
         }
     }
-    let mut request = client.get(url);
-    if let Some(token) = config.bearer_token() {
-        request = request.bearer_auth(token);
-    }
-    let response = request
-        .send()
-        .map_err(|e| format!("RockServer is unavailable: {e}"))?;
+    let response = send_with_retry(|client| {
+        let mut request = client.get(url.as_str());
+        if let Some(token) = config.bearer_token() {
+            request = request.bearer_auth(token);
+        }
+        request
+    })?;
     if !response.status().is_success() {
         return Err(format!(
             "RockServer returned HTTP {}",
@@ -459,6 +536,46 @@ mod tests {
     }
 
     #[test]
+    fn search_retries_transient_transport_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (first, _) = listener.accept().unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let count = second.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = r#"{"stations":[],"total":0,"has_more":false}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            second.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let config = RuntimeConfig::for_test(format!("http://{address}"), None);
+        assert!(
+            search(&config, "rock", "en", 20, 0)
+                .unwrap()
+                .stations
+                .is_empty()
+        );
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("post /api/v1/search http/1.1\r\n"));
+    }
+
+    #[test]
     fn public_search_uses_v1_without_authorization() {
         let (base_url, server) = serve_one(r#"{"stations":[],"total":0,"has_more":false}"#);
         let config = RuntimeConfig::for_test(base_url, None);
@@ -505,6 +622,29 @@ mod tests {
         let config = RuntimeConfig::for_test(base_url, None);
         let err = get_station(&config, "unknown").unwrap_err();
         assert!(err.contains("not found"));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn languages_endpoint_parses_list_without_authorization() {
+        let body = r#"{"languages":[{"code":"en","name":"English","display_name":"English"},{"code":" RU ","name":"Русский","display_name":"Русский"}]}"#;
+        let (base_url, server) = serve_one(body);
+        let config = RuntimeConfig::for_test(base_url, None);
+        let languages = list_languages(&config).unwrap();
+        assert_eq!(languages.len(), 2);
+        assert_eq!(languages[0].code, "en");
+        assert_eq!(languages[0].display_name, "English");
+        assert_eq!(languages[1].code, "ru");
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /api/v1/languages http/1.1\r\n"));
+        assert!(!request.contains("authorization:"));
+    }
+
+    #[test]
+    fn languages_endpoint_reports_invalid_payload() {
+        let (base_url, server) = serve_one(r#"{"languages":"broken"}"#);
+        let config = RuntimeConfig::for_test(base_url, None);
+        assert!(list_languages(&config).is_err());
         let _ = server.join();
     }
 

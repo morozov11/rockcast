@@ -90,6 +90,9 @@ pub struct AccountProfile {
     pub(crate) account_display_name: String,
     pub(crate) device_display_name: String,
     pub(crate) device_type: String,
+    /// Preferred communication language code from the server account, if set.
+    #[serde(default)]
+    pub(crate) language: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -141,6 +144,17 @@ pub(super) struct Completion {
     pub(super) account_display_name: String,
     pub(super) device_display_name: String,
     pub(super) device_type: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct AccountLanguage {
+    #[serde(default)]
+    pub(super) language: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct UpdateAccountLanguage<'a> {
+    pub(super) language: Option<&'a str>,
 }
 
 #[derive(Serialize, Deserialize)]

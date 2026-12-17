@@ -19,6 +19,9 @@ use super::super::{
 impl RockCastApp {
     pub(in crate::app) fn draw_header(&mut self, ctx: &egui::Context, ui: &mut Ui) {
         let mut switch_lang = None;
+        let mut switch_communication_language = None;
+        let mut switch_microphone: Option<Option<String>> = None;
+        let mut refresh_microphones = false;
         let mut open_account = false;
 
         let acc_color = if account_session_active(&self.account_state) {
@@ -28,6 +31,24 @@ impl RockCastApp {
         };
         let acc_label = self.lang.t().account_menu;
         let current_lang = self.lang;
+        let current_communication_language = self.effective_communication_language();
+        let communication_language_label = crate::i18n::fmt1(
+            self.lang.t().communication_language,
+            self.communication_language_label(),
+        );
+        let communication_language_options = self.communication_language_options();
+        let current_microphone = self
+            .settings
+            .voice_microphone
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let microphone_label = crate::i18n::fmt1(self.lang.t().microphone, self.microphone_label());
+        let microphone_devices = self.microphone_devices.clone();
+        let microphone_default_label = self.lang.t().microphone_default;
+        let microphone_not_found = self.lang.t().microphone_not_found;
+        let microphone_none_found = self.lang.t().microphone_none_found;
 
         tui(ui, ui.id().with("app_header"))
             .reserve_available_width()
@@ -115,6 +136,71 @@ impl RockCastApp {
                             open_account = true;
                         }
 
+                        let microphones_menu = ui.menu_button(
+                            RichText::new(microphone_label)
+                                .color(MUTED)
+                                .size(theme::FS_BODY),
+                            |ui| {
+                                let default_selected = current_microphone.is_none();
+                                if ui
+                                    .selectable_label(default_selected, microphone_default_label)
+                                    .clicked()
+                                {
+                                    if !default_selected {
+                                        switch_microphone = Some(None);
+                                    }
+                                    ui.close();
+                                }
+                                ui.separator();
+                                for name in &microphone_devices {
+                                    let selected =
+                                        current_microphone.as_deref() == Some(name.as_str());
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        if !selected {
+                                            switch_microphone = Some(Some(name.clone()));
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                                if let Some(current) = &current_microphone
+                                    && !microphone_devices.iter().any(|name| name == current)
+                                {
+                                    ui.separator();
+                                    let _ = ui.selectable_label(
+                                        true,
+                                        crate::i18n::fmt1(microphone_not_found, current),
+                                    );
+                                }
+                                if microphone_devices.is_empty() {
+                                    ui.label(microphone_none_found);
+                                }
+                            },
+                        );
+                        let microphones_response = microphones_menu.response;
+                        if microphones_response.clicked() {
+                            refresh_microphones = true;
+                        }
+                        if let Some(current) = &current_microphone {
+                            microphones_response.on_hover_text(current);
+                        }
+
+                        ui.menu_button(
+                            RichText::new(communication_language_label)
+                                .color(MUTED)
+                                .size(theme::FS_BODY),
+                            |ui| {
+                                for (code, label) in &communication_language_options {
+                                    let selected = *code == current_communication_language;
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        if !selected {
+                                            switch_communication_language = Some(code.clone());
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            },
+                        );
+
                         ui.menu_button(
                             RichText::new(current_lang.native_name())
                                 .color(MUTED)
@@ -137,6 +223,16 @@ impl RockCastApp {
 
         if let Some(lang) = switch_lang {
             self.set_language(ctx, lang);
+        }
+        if let Some(code) = switch_communication_language {
+            self.set_communication_language(code);
+        }
+        if let Some(microphone) = switch_microphone {
+            self.set_voice_microphone(microphone);
+        }
+        if refresh_microphones {
+            self.refresh_microphones();
+            ctx.request_repaint();
         }
         if open_account {
             self.account_open = true;

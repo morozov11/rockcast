@@ -44,6 +44,40 @@ pub(super) struct AccountContext {
     pub(super) devices: Vec<crate::session::Device>,
 }
 
+/// Tracks the communication language change awaiting confirmation from the
+/// account service so stale responses cannot clear a newer choice and a
+/// pending local change is not overwritten by a later account refresh.
+#[derive(Default)]
+pub(super) struct AccountLanguageSync {
+    pending: Option<String>,
+    generation: u64,
+}
+
+impl AccountLanguageSync {
+    pub(in crate::app) fn request(&mut self, code: String) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = Some(code);
+        self.generation
+    }
+
+    pub(in crate::app) fn pending(&self) -> Option<&str> {
+        self.pending.as_deref()
+    }
+
+    pub(in crate::app) fn accepts(&self, generation: u64, code: &str) -> bool {
+        generation == self.generation && self.pending.as_deref() == Some(code)
+    }
+
+    pub(in crate::app) fn complete(&mut self) {
+        self.pending = None;
+    }
+
+    pub(in crate::app) fn clear(&mut self) {
+        self.pending = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
 pub(super) enum AccountUiState {
     Disconnected {
         device_name: String,
@@ -159,6 +193,12 @@ pub struct RockCastApp {
     pub(super) account_state: AccountUiState,
     pub(super) account_load_started: bool,
     pub(super) account_refreshing: bool,
+    /// Communication languages published by RockServer (`GET /api/v1/languages`).
+    pub(super) communication_languages: Vec<crate::rockserver::LanguageSummary>,
+    pub(super) communication_languages_loaded: bool,
+    pub(super) communication_languages_loading: bool,
+    pub(super) communication_languages_retry_at: Option<Instant>,
+    pub(super) account_language_sync: AccountLanguageSync,
     pub(super) revoke_confirmation: Option<String>,
     pub(super) pairing_link_copied: bool,
     pub(super) track: String,
@@ -168,6 +208,8 @@ pub struct RockCastApp {
     pub(super) loading_devices: bool,
     pub(super) voice_busy: bool,
     pub(super) voice_recording: Option<Arc<AtomicBool>>,
+    /// Input devices shown in the header microphone picker.
+    pub(super) microphone_devices: Vec<String>,
     pub(super) voice_fallback: VecDeque<Station>,
     pub(super) voice_search_query: Option<String>,
     /// Query string of the active station search results currently displayed in `stations`.
@@ -302,6 +344,11 @@ impl RockCastApp {
             },
             account_load_started: false,
             account_refreshing: false,
+            communication_languages: Vec::new(),
+            communication_languages_loaded: false,
+            communication_languages_loading: false,
+            communication_languages_retry_at: None,
+            account_language_sync: AccountLanguageSync::default(),
             revoke_confirmation: None,
             pairing_link_copied: false,
             track: t.track_hint.into(),
@@ -311,6 +358,7 @@ impl RockCastApp {
             loading_devices: false,
             voice_busy: false,
             voice_recording: None,
+            microphone_devices: Vec::new(),
             voice_fallback: VecDeque::new(),
             voice_search_query: None,
             active_search_query: None,
@@ -398,6 +446,7 @@ impl eframe::App for RockCastApp {
 
         self.bootstrap();
         self.poll_messages(&ctx);
+        self.tick_communication_languages();
         self.tick_personal_sync();
         let device_commands_pending = self.poll_device_control_commands();
         self.poll_pairing();
@@ -431,6 +480,8 @@ impl eframe::App for RockCastApp {
             || self.voice_busy
             || self.account_load_started
             || self.account_refreshing
+            || self.communication_languages_loading
+            || self.communication_languages_retry_at.is_some()
             || device_commands_pending
             || self.sync_running
             || self.sync_debounce_at.is_some()
@@ -669,5 +720,39 @@ mod track_title_tests {
         );
         assert_eq!(bounded_track_title("Radio", "Radio"), None);
         assert_eq!(bounded_track_title("  ", "Radio"), None);
+    }
+}
+
+#[cfg(test)]
+mod account_language_sync_tests {
+    use super::AccountLanguageSync;
+
+    #[test]
+    fn stale_results_cannot_clear_newer_pending_language() {
+        let mut sync = AccountLanguageSync::default();
+        assert_eq!(sync.pending(), None);
+
+        let first = sync.request("en".into());
+        assert_eq!(sync.pending(), Some("en"));
+        assert!(sync.accepts(first, "en"));
+
+        let second = sync.request("ru".into());
+        assert_eq!(sync.pending(), Some("ru"));
+        assert!(!sync.accepts(first, "en"));
+        assert!(!sync.accepts(second, "en"));
+        assert!(sync.accepts(second, "ru"));
+
+        sync.complete();
+        assert_eq!(sync.pending(), None);
+        assert!(!sync.accepts(second, "ru"));
+    }
+
+    #[test]
+    fn clear_invalidates_in_flight_request() {
+        let mut sync = AccountLanguageSync::default();
+        let generation = sync.request("en".into());
+        sync.clear();
+        assert_eq!(sync.pending(), None);
+        assert!(!sync.accepts(generation, "en"));
     }
 }
